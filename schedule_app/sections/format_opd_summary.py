@@ -20,61 +20,88 @@ from schedule_app.reports.report_appearance import apply_report_appearance, add_
 import zipfile
 
 
+_DATE_HEADER = re.compile(r"^[A-Za-z]+ \d{1,2}, \d{4}$")
+_WEEKDAYS = {"monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"}
+_COMPLEX_TASKS = {"hope drive clinic am", "hope drive clinic pm"}
+_TASK_ALIASES = {"nursery weekday 8a-5p": "nursery weekday 8a-6p"}
+
+
+def _cell_text(value):
+    """Normalize QGenda spacing without turning a blank cell into a provider."""
+    if pd.isna(value):
+        return ""
+    return str(value).replace("\xa0", " ").strip()
+
+
+def _add_calendar(df, assignments_by_date, base_map):
+    """Merge one QGenda calendar. Each day has a task column and a provider column."""
+    dates = {}
+    for row, cells in enumerate(df.itertuples(index=False, name=None)):
+        for col, value in enumerate(cells):
+            text = _cell_text(value)
+            if _DATE_HEADER.fullmatch(text):
+                try:
+                    day = pd.to_datetime(text).date()
+                except (TypeError, ValueError, OverflowError):
+                    continue
+                dates.setdefault(day, (row, col))
+
+    for day, (header_row, task_col) in dates.items():
+        # Keep the date even when pandas trimmed the empty last provider
+        # column. Another calendar may still have assignments for this day.
+        if day not in assignments_by_date:
+            assignments_by_date[day] = {task: [] for task in base_map}
+        group = assignments_by_date[day]
+        provider_col = task_col + 1
+        if provider_col >= df.shape[1]:
+            continue
+
+        for row in range(header_row + 1, len(df)):
+            task = _cell_text(df.iat[row, task_col]).lower()
+            if task in _WEEKDAYS or _DATE_HEADER.fullmatch(task):
+                break
+            task = _TASK_ALIASES.get(task, task)
+            if task not in group:
+                continue
+            provider = _cell_text(df.iat[row, provider_col])
+            if provider:
+                group[task].append(provider)
+
+
 @with_saved_report_wording
 def render():
     """Render the Format OPD + Summary sidebar section."""
-    # ─── Inputs ────────────────────────────────────────────────────────────────────
-    # Required keywords to look for in the content
-    #required_keywords = ["academic general pediatrics", "hospitalists", "complex care", "adol med"]
-    required_keywords = ["academic general pediatrics", "hospitalists", "complex care"]
+    required_keywords = ("academic general pediatrics", "hospitalists", "complex care")
     found_keywords = set()
-    
-    schedule_files = st.file_uploader("1) Upload one or more QGenda calendar Excel(s)",type=["xlsx", "xls"],accept_multiple_files=True)
-    
-    #if schedule_files:
-    #    for file in schedule_files:
-    #        try:
-    #            # Read the first sheet
-    #            df = pd.read_excel(file, sheet_name=0, header=None)
-    
-    #            # Flatten all string values to a list of lowercase strings
-    #            cell_values = df.astype(str).apply(lambda x: x.str.lower()).values.flatten().tolist()
-    
-    #            # Check if any keyword is found in cell values
-    #            for keyword in required_keywords:
-    #                if any(keyword in val for val in cell_values):
-    #                    found_keywords.add(keyword)
-    
-    #       except Exception as e:
-    #           st.error(f"Error reading {file.name}: {e}")
+    schedule_files = st.file_uploader(
+        "1) Upload one or more QGenda calendar Excel(s)",
+        type=["xlsx", "xls"], accept_multiple_files=True,
+    )
+    calendars = []
+    for file in schedule_files or []:
+        try:
+            file.seek(0)
+            df = pd.read_excel(file, sheet_name=0, header=None, dtype=str)
+        except Exception as exc:
+            st.error(f"Error reading {file.name}: {exc}")
+            return
+        calendars.append(df)
+        cell_values = {_cell_text(value).lower() for value in df.to_numpy().flat}
+        for keyword in required_keywords:
+            if any(keyword in value for value in cell_values):
+                found_keywords.add(keyword)
+        # Some exports are titled "Department of Pediatrics". Identify
+        # Complex Care by the actual clinic tasks in those calendars.
+        if _COMPLEX_TASKS.intersection(cell_values):
+            found_keywords.add("complex care")
 
-    if schedule_files:
-        for file in schedule_files:
-            try:
-                df = pd.read_excel(file, sheet_name=0, header=None)
-    
-                cell_values = [
-                    str(val).strip().lower()
-                    for row in df.values
-                    for val in row
-                    if pd.notna(val)
-                ]
-    
-                for keyword in required_keywords:
-                    if any(keyword in val for val in cell_values):
-                        found_keywords.add(keyword)
-    
-            except Exception as e:
-                st.error(f"Error reading {file.name}: {e}")
-    
-        # Identify missing calendars
+    if calendars:
         missing_keywords = [k for k in required_keywords if k not in found_keywords]
-    
         if missing_keywords:
             st.warning(f"Missing required calendar(s): {', '.join(missing_keywords)}. Please upload all required calendars.")
         else:
             st.success("All required calendars uploaded and verified by content.")
-    
+
     student_file = st.file_uploader("2) Upload Redcap Rotation list CSV (must have a 'legal_name' and 'start_date' column)",type=["csv"])
     
     #record_id = st.text_input("3) Enter the REDCap record_id for this batch", "")
@@ -88,7 +115,6 @@ def render():
     
     # ─── Prep: Date regex & maps ───────────────────────────────────────────────────
     
-    date_pat = re.compile(r'^[A-Za-z]+ \d{1,2}, \d{4}$')
     base_map = {
         "hope drive am continuity":    "hd_am_",
         "hope drive pm continuity":    "hd_pm_",
@@ -153,48 +179,17 @@ def render():
         
     # ─── 1. Aggregate schedule assignments by date ────────────────────────────────
     assignments_by_date = {}
-    for file in schedule_files:
-        df = pd.read_excel(file, header=None, dtype=str)
-    
-        # find all date cells
-        date_positions = []
-        for r in range(df.shape[0]):
-            for c in range(df.shape[1]):
-                val = str(df.iat[r,c]).replace("\xa0"," ").strip()
-                if date_pat.match(val):
-                    try:
-                        d = pd.to_datetime(val).date()
-                        date_positions.append((d,r,c))
-                    except:
-                        pass
-    
-        # dedupe to the topmost row per date
-        unique = {}
-        for d,r,c in date_positions:
-            if d not in unique or r < unique[d][0]:
-                unique[d] = (r,c)
-    
-        # before the loop, define:
-        day_names = {"monday","tuesday","wednesday","thursday","friday","saturday","sunday"}
-        
-        # collect providers under each date
-        for d, (row0,col0) in unique.items():
-            grp = assignments_by_date.setdefault(d, {des:[] for des in base_map})
-            
-            for r in range(row0+1, df.shape[0]):
-                raw = str(df.iat[r, col0]).replace("\xa0", " ").strip()
-                # stop if we hit a blank row
-                if raw == "":
-                    break
-                # stop if we hit another date header
-                if date_pat.match(raw):
-                    break
-    
-                desc = raw.lower()
-                prov = str(df.iat[r, col0+1]).strip()
-                if desc in grp and prov:
-                    grp[desc].append(prov)
-    
+    for df in calendars:
+        _add_calendar(df, assignments_by_date, base_map)
+
+    sorted_dates = sorted(assignments_by_date)
+    if len(sorted_dates) < 28:
+        st.error(
+            f"Found {len(sorted_dates)} calendar dates. The OPD workbook needs four full "
+            "weeks (28 dates). Upload the QGenda Calendar by Task export for the full rotation."
+        )
+        return
+
     # ─── Provider filter UI ──────────────────────────────────────────────────────
     all_providers = sorted({
         p.strip()
@@ -242,7 +237,7 @@ def render():
     
     # ─── 3. Build the single REDCap row ───────────────────────────────────────────
     redcap_row = {"record_id": record_id}
-    sorted_dates = sorted(assignments_by_date.keys())
+    overflow = []
     
     for idx, date in enumerate(sorted_dates, start=1):
         redcap_row[f"hd_day_date{idx}"] = date
@@ -260,6 +255,12 @@ def render():
             # Do not mutate the original list
             filtered = [p for p in provs if p in effective_allowed]
         
+            # The standard template reserves eight continuity rows per half-day.
+            # Report providers beyond the template limit instead of silently losing them.
+            if idx <= 28 and des in ("hope drive am continuity", "hope drive pm continuity") and len(filtered) > 8:
+                shift = des.split()[2].upper()
+                overflow.append(f"{date:%b %d} {shift}: {', '.join(filtered[8:])}")
+
             # If the group has a minimum requirement, pad by repeating the first allowed provider
             req = min_required.get(des, len(filtered))
             if filtered and len(filtered) < req:
@@ -294,6 +295,11 @@ def render():
                 # note the suffix goes BEFORE the slot index
                 redcap_row[f"{prefix}{suffix}{i}"] = person
                 
+    if overflow:
+        st.warning("Hope Drive has eight continuity slots per shift. These additional providers "
+                   "will not fit in the OPD workbook. Review the provider filter before generating.")
+        st.text("\n".join(overflow))
+
     # append student slots s1,s2,...
     for i,name in enumerate(legal_names, start=1):
         redcap_row[f"s{i}"] = name
@@ -404,12 +410,6 @@ def render():
     csv_full = out_df.to_csv(index=False).encode("utf-8")
     
     
-    excel_bytes = generate_opd_workbook(out_df)
-    #st.download_button(label="⬇️ Download OPD.xlsx",data=excel_bytes,file_name="OPD.xlsx",mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-
-
-    # --- MODIFIED update_excel_from_csv function to work with bytes ---
-            
     # --- Configuration for update_excel_from_csv (your mappings) ---
     data_mappings        = []
     excel_column_letters = ['B','C','D','E','F','G','H']
@@ -628,46 +628,30 @@ def render():
         for key in mapping_keys:
             val = base_map[key]
         
-            # Decide which side(s) this key applies to
-            am_prefix = pm_prefix = None
+            # Schedule keys such as "hope drive clinic pm" end in the
+            # shift name. Match a whole word, including at the end of a key.
             if isinstance(val, list):
-                am_prefix, pm_prefix = val
+                shifts = {"AM": val[0], "PM": val[1]}
+            elif "am" in key.split():
+                shifts = {"AM": val}
+            elif "pm" in key.split():
+                shifts = {"PM": val}
             else:
-                k = key.lower()
-                if " am " in k:
-                    am_prefix = val
-                elif " pm " in k:
-                    pm_prefix = val
-                else:
-                    # keys that don't encode AM/PM (rare) write to both
-                    am_prefix = pm_prefix = val
-    
-            for week_idx in range(1, num_weeks + 1):
-                week_base  = (week_idx - 1) * 24
-                day_offset = (week_idx - 1) * 7
-    
+                # Custom sites use the same provider list for both shifts.
+                shifts = {"AM": val, "PM": val}
+
+            for week_idx in range(num_weeks):
                 for day_idx, col in enumerate(excel_column_letters, start=1):
-                    day_num = day_idx + day_offset
-    
-                    # AM continuity (_1–10)
-                    for prov in range(1, 11):
-                        row = week_base + cont_row_defs['AM'] + (prov - 1)
-                        data_mappings.append({
-                            'csv_column': f"{am_prefix}d{day_num}_{prov}",
-                            'excel_sheet': ws,
-                            'excel_cell': f"{col}{row}",
-                        })
-    
-                    # PM continuity (_1-10)
-                    for prov in range(1, 11):
-                        row = week_base + cont_row_defs['PM'] + (prov - 1)
-                        data_mappings.append({
-                            'csv_column': f"{pm_prefix}d{day_num}_{prov}",
-                            'excel_sheet': ws,
-                            'excel_cell': f"{col}{row}",
-                        })
-    
-                
+                    day_num = day_idx + week_idx * 7
+                    for shift, prefix in shifts.items():
+                        start_row = week_idx * 24 + cont_row_defs[shift]
+                        for prov in range(1, 11):
+                            data_mappings.append({
+                                'csv_column': f'{prefix}d{day_num}_{prov}',
+                                'excel_sheet': ws,
+                                'excel_cell': f'{col}{start_row + prov - 1}',
+                            })
+
     # --- Main execution flow for generating and then updating the workbook ---
     st.subheader("Generate & Update OPD.xlsx + Summary")
     
