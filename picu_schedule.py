@@ -136,32 +136,50 @@ def window_dates(all_dates, start_date):
 
 
     
-PRESENTER_SLOTS = ("current1", "current2", "current3")
 PRESENTER_DAYS = range(1, 28)
 PRESENTER_FIELDS = ("shi", "ass", "p_att", "s_att", "p_app", "s_app")
+PRESENTER_DAILY = [f"{field}{day:02}" for field in PRESENTER_FIELDS for day in PRESENTER_DAYS]
+PRESENTER_WEEKLY = [f"wk{w}_{role}_{rank}" for role in ("att", "app")
+                    for w in range(1, 5) for rank in ("p", "s")]
+PRESENTER_DATES = ["d00"] + [f"d{i:02}" for i in range(2, 29)] + ["start_date"]
+# These fields belong to the schedule in the destination project. Never include
+# unrelated source forms, survey identifiers, timestamps or raw coverage fields.
+PRESENTER_EXTRA = ["schedule_complete", "preceptorlist", "preceptorlist_2",
+                   *PRESENTER_WEEKLY, "headshot_link"]
 
 
 def presenter_read(upload):
-    frame = pd.read_csv(upload, dtype=str, keep_default_na=False, encoding="utf-8-sig")
+    """Read a local REDCap export, preserving IDs, empty cells and free text."""
+    if hasattr(upload, "seek"):
+        upload.seek(0)
+    filename = str(getattr(upload, "name", upload)).lower()
+    if filename.endswith(".xlsx"):
+        frame = pd.read_excel(upload, dtype=str, keep_default_na=False)
+    else:
+        frame = pd.read_csv(upload, dtype=str, keep_default_na=False, encoding="utf-8-sig")
     frame.columns = frame.columns.str.strip().str.lower()
     if frame.columns.has_duplicates or "record_id" not in frame:
-        raise ValueError("Use a CSV with unique field names and a record_id column.")
+        raise ValueError("Use a raw export with unique field names and a record_id column.")
     frame["record_id"] = frame["record_id"].str.strip()
     if "start_date" in frame:
         frame["start_date"] = frame["start_date"].map(to_date_or_none)
-    return frame.drop_duplicates()
+    return frame.drop_duplicates().reset_index(drop=True)
 
 
-def presenter_row(slot, start, name, grid):
-    row = {"record_id": slot, "rosterpresent": "1"}
-    for field in PRESENTER_FIELDS:
-        for day, value in enumerate(grid[field], 1):
-            row[f"{field}{day:02}"] = str(value) if pd.notna(value) and str(value).strip() else ""
-    row["name"] = name.strip()
-    for day in range(29):
-        key = "start_date" if day == 1 else f"d{day:02}"
-        row[key] = (start + timedelta(days=day - 1)).isoformat()
-    return row
+def presenter_active(frame, effective):
+    """Keep every rotation active on the selected date, including its final day."""
+    earliest = effective - timedelta(days=27)
+    return frame[frame["start_date"].between(earliest, effective)]
+
+
+def presenter_headshot(record_id, source, headshots):
+    if headshots is None:
+        return str(source.get("student_headshot_link", "")).strip()
+    matches = headshots.loc[headshots["record_id"] == record_id, "student_headshot_link"]
+    links = matches.str.strip().replace("", pd.NA).dropna().unique()
+    if len(links) > 1:
+        raise ValueError(f"Conflicting headshot links for {record_id}. Keep one link per student.")
+    return links[0] if len(links) else ""
 
 
 def presenter_grid(start, source):
@@ -172,101 +190,175 @@ def presenter_grid(start, source):
     ])
 
 
-def presenter_page():
-    st.header("PICU AI Presenter")
-    batch_file = st.file_uploader("Batch import CSV", type=["csv"], key="presenter_batch")
-    details_file = st.file_uploader(
-        "Optional student roster or schedule CSV", type=["csv"], key="presenter_details",
-        help="Match by record_id and, if present, start_date. You can also select a current record from a Presenter export."
-    )
-    if batch_file is None:
+def presenter_row(slot, source, headshot):
+    """Keep the posted schedule intact. Use the presenter's one-based calendar."""
+    row = {"record_id": slot}
+    row.update({key: source.get(key, "") for key in PRESENTER_DAILY})
+    row.update({key: source[key] for key in PRESENTER_EXTRA if key in source})
+    row["name"] = source.get("name", "")
+    start = source["start_date"]
+    for key in PRESENTER_DATES:
+        offset = 0 if key == "start_date" else int(key[1:]) - 1
+        value = to_date_or_none(source.get(key, ""))
+        row[key] = (value or (start + timedelta(days=offset))).isoformat()
+    row["student_headshot_link"] = headshot
+    row["rosterpresent"] = "1"
+    return row
+
+
+def presenter_export(rows, clear_third=False):
+    result = list(rows)
+    # The original always posted current1 and current2. Touch current3 only
+    # for a third student or when explicitly clearing a previous third student.
+    while len(result) < (3 if clear_third else 2):
+        result.append({"record_id": f"current{len(result)+1}", "rosterpresent": "0"})
+    return pd.DataFrame(result).fillna("")
+
+
+def presenter_student_pdf(row):
+    """Render one active student's final Presenter row in the original letter layout."""
+    from xml.sax.saxutils import escape
+    from reportlab.lib.colors import HexColor
+    from reportlab.lib.enums import TA_CENTER
+    from reportlab.lib.pagesizes import landscape, letter
+    from reportlab.lib.styles import ParagraphStyle
+    from reportlab.lib.units import inch
+    from reportlab.pdfgen.canvas import Canvas
+    from reportlab.platypus import Paragraph
+
+    if str(row.get("rosterpresent")) != "1":
+        raise ValueError("No active schedule for this student.")
+
+    # The presentation starts on the date before shift 01 and ends on shift 27.
+    # d28 is the next Sunday and has no corresponding shift in the source.
+    date_keys = ["d00", "start_date"] + [f"d{i:02}" for i in range(2, 28)]
+    dates = [date.fromisoformat(row[key]) for key in date_keys]
+    if any(day != dates[0] + timedelta(days=i) for i, day in enumerate(dates)):
+        raise ValueError("Check the rotation dates. They must be consecutive for this calendar.")
+
+    result = io.BytesIO()
+    width, height = landscape(letter)
+    canvas = Canvas(result, pagesize=(width, height))
+    title = f"{row['name'].strip()} PICU Acting Internship Schedule"
+    canvas.setTitle(title)
+    canvas.setLineWidth(0.5)
+    left = 0.30 * inch
+    full_width = width - 2 * left
+    label_width = 1.35 * inch
+    day_width = (full_width - label_width) / 7
+    widths = [label_width] + [day_width] * 7
+    top = height - left - 6
+
+    def draw_band(values, color, inches, size=9, bold=False, assignment=False):
+        nonlocal top
+        band_height = inches * inch
+        top -= band_height
+        canvas.setFillColor(HexColor("#" + color))
+        canvas.rect(left, top, full_width, band_height, fill=1, stroke=1)
+        x = left
+        for col, raw in enumerate(values):
+            cell_width = full_width if len(values) == 1 else widths[col]
+            if col:
+                canvas.line(x, top, x, top + band_height)
+            text = escape(str(raw).strip()).replace("\n", "<br/>")
+            if text:
+                font = "Helvetica-Bold" if bold or not col else "Helvetica"
+                points = 6 if assignment and col else size
+                # Fit long preceptor names and assignment text without truncation.
+                while points >= 5:
+                    style = ParagraphStyle("cell", fontName=font, fontSize=points,
+                                           leading=points + 1, alignment=TA_CENTER)
+                    cell = Paragraph(text, style)
+                    _, used = cell.wrap(cell_width - 4, band_height)
+                    if used <= band_height - 1:
+                        cell.drawOn(canvas, x + 2, top + (band_height - used) / 2)
+                        break
+                    points -= 0.25
+                else:
+                    raise ValueError(f"Text is too long in {values[0] or 'provider row'}, column {col+1}. Shorten it for the one-page PDF.")
+            x += cell_width
+
+    draw_band([title], "c2e0f4", 0.26, size=12, bold=True)
+    top -= 0.06 * inch
+    weekdays = ("MON", "TUES", "WED", "THU", "FRI", "SAT", "SUN")
+    draw_band([""] + [weekdays[d.weekday()] for d in dates[:7]], "ecf0f1", 0.20, bold=True)
+    for week in range(1, 5):
+        start = (week - 1) * 7
+        if start:
+            draw_band([""] * 8, "34495e", 0.06)
+        draw_band([f"WEEK {week}"] + [d.strftime("%m-%d-%Y") for d in dates[start:start+7]],
+                  "eccafa", 0.20, bold=True)
+        # Keep the original three provider bands. Secondary attendings stay in the CSV.
+        for field, label, color, inches in (
+            ("p_att", row.get(f"wk{week}_att_p", ""), "feb783", 0.35),
+            ("p_app", row.get(f"wk{week}_app_p", ""), "fbeeb8", 0.35),
+            ("s_app", row.get(f"wk{week}_app_s", ""), "c79fc5", 0.35),
+            ("shi", "STUDENT SHIFT HRS", "bfedd2", 0.20),
+            ("ass", "ASSIGNMENTS", "ced4d9", 0.30),
+        ):
+            prior = "OFF" if field == "shi" else "-"
+            values = [row.get(f"{field}{i:02}", "") if i else prior for i in range(start, start+7)]
+            draw_band([label] + values, color, inches, assignment=(field == "ass"))
+    canvas.showPage()
+    canvas.save()
+    return result.getvalue()
+
+
+def presenter_pdf_downloads(rows):
+    """Keep student files separate and make review available before CSV import."""
+    students = [r for r in rows if r["rosterpresent"] == "1" and r["name"].strip()
+                and any(r[key].strip() for key in PRESENTER_DAILY[:27])]
+    if not students:
         return
-    try:
-        batch = presenter_read(batch_file)
-        details = presenter_read(details_file) if details_file is not None else None
-    except (ValueError, UnicodeError, pd.errors.ParserError) as exc:
-        st.error(str(exc))
-        return
-    if "start_date" not in batch:
-        st.error("The batch CSV needs a start_date column.")
-        return
-    valid = batch["start_date"].notna() & batch["record_id"].ne("")
-    if not valid.all():
-        st.warning(f"Skipped {int((~valid).sum())} rows missing a valid date or student ID.")
-    batch = batch[valid]
-    dates = sorted(batch["start_date"].unique())
-    if not dates:
-        st.error("No rotation dates found.")
-        return
-    start = st.selectbox("Rotation start date", dates, index=None,
-                         format_func=lambda d: d.isoformat(), placeholder="Select a rotation")
-    if start is None:
-        return
-    group = batch[batch["start_date"] == start]
-    ids = group["record_id"].unique().tolist()
-    default_ids = [rid for rid in ids if rid.lower() not in {"test", "testing"}]
-    if len(default_ids) != len(ids):
-        st.caption("Test records are unselected by default.")
-    chosen = st.multiselect("Students in presenter order", ids, default=default_ids, key=f"ids_{start}")
-    if not chosen:
-        return
-    if len(chosen) > len(PRESENTER_SLOTS):
-        st.error("The presenter has three slots. Select up to three students.")
-        return
-    st.caption(f"{len(chosen)} student(s) selected. Unused slots will have rosterpresent set to 0.")
-    st.info("Provider coverage does not establish student arrival times. Review each student's shifts. Use OFF or EXCUSED ABSENCE for days away.")
-    output = []
-    ready = True
-    for slot, rid in zip(PRESENTER_SLOTS, chosen):
-        st.subheader(f"{slot} · {rid}")
-        matches = group[group["record_id"] == rid]
-        if len(matches) > 1:
-            st.error(f"Conflicting batch rows for {rid}. Resolve them before exporting.")
+    st.subheader("Student review")
+    st.caption("Each PDF contains one student's schedule. Edit the schedule above to update both the PDF and the CSV.")
+    for row in students:
+        name = row["name"].strip()
+        try:
+            content = presenter_student_pdf(row)
+        except ImportError:
+            st.warning("PDF downloads need ReportLab. Add reportlab to requirements.txt or run python -m pip install reportlab.")
             return
-        source = matches.iloc[0].to_dict()
-        if details is not None:
-            pool = details
-            if "start_date" in pool:
-                pool = pool[pool["start_date"] == start]
-            matched = pool[pool["record_id"] == rid]
-            if matched.empty and "start_date" in pool:
-                prior = pool[pool["record_id"].isin(PRESENTER_SLOTS)]
-                if not prior.empty:
-                    pick = st.selectbox("Use an existing schedule for this student", [None] + prior.index.tolist(),
-                        format_func=lambda j: "No existing schedule" if j is None else
-                        f"{prior.at[j, 'record_id']} · {prior.loc[j].get('name', '')}",
-                        key=f"prior_{start}_{rid}")
-                    if pick is not None:
-                        matched = prior.loc[[pick]]
-            if len(matched) > 1:
-                st.error(f"Multiple roster rows match {rid}. Supply one row per student and rotation.")
-                return
-            if len(matched):
-                source.update({k: v for k, v in matched.iloc[0].items() if v != ""})
-        key = f"{start}_{rid}_{hash(tuple(source.items()))}"
-        name = st.text_input("Student name", value=next((format_name(source.get(k)) for k in
-            ("name", "legal_name", "student_name") if source.get(k)), ""), key="name_"+key)
-        grid = presenter_grid(start, source)
-        with st.expander("Fill blank shifts by week"):
-            weeks = st.columns(4)
-            for w, col in enumerate(weeks):
-                pattern = col.selectbox(f"Week {w + 1}", ["Leave blank", "Days Mon-Fri", "Days Mon-Sat",
-                    "Nights Mon-Thu", "OFF", "EXCUSED ABSENCE"], key=f"week_{w}_{key}")
-                for j in range(w * 7, min(w * 7 + 7, 27)):
-                    if grid.at[j, "shi"] or pattern == "Leave blank":
-                        continue
-                    weekday = (start + timedelta(days=j)).weekday()
-                    if pattern.startswith("Days"):
-                        shift = "6AM-6PM" if weekday < (5 if pattern.endswith("Fri") else 6) else "OFF"
-                    elif pattern.startswith("Nights"):
-                        shift = "5PM-6AM" if weekday < 4 else "OFF"
-                    else:
-                        shift = pattern
-                    grid.at[j, "shi"] = shift
-        labels = ["Shift", "Assessment", "Primary attending", "Secondary attending", "Primary APP/fellow", "Secondary APP/fellow"]
-        edited = st.data_editor(grid, hide_index=True, disabled=["Day", "Date"],
-            column_config=dict(zip(PRESENTER_FIELDS, labels)), key="grid_"+key, height=430)
-        row = presenter_row(slot, start, name, edited)
+        except ValueError as exc:
+            st.warning(f"Could not create the PDF for {name}. {exc}")
+            continue
+        safe_name = re.sub(r'[^\w .\'-]', "_", name).strip(". ") or row["record_id"]
+        st.download_button(
+            f"Download PDF for {name} ({row['start_date']})", content,
+            file_name=f"{safe_name} PICU AI Schedule.pdf", mime="application/pdf",
+            key=f"pdf_{row['record_id']}_{row['start_date']}",
+        )
+
+
+def presenter_edit(source, key):
+    start = source["start_date"]
+    name = st.text_input("Student name", value=source["name"], key="name_"+key)
+    grid = presenter_grid(start, source)
+    with st.expander("Fill blank shifts by week"):
+        weeks = st.columns(4)
+        for w, col in enumerate(weeks):
+            pattern = col.selectbox(f"Week {w + 1}", ["Leave blank", "Days Mon-Fri", "Days Mon-Sat",
+                "Nights Mon-Thu", "OFF", "EXCUSED ABSENCE"], key=f"week_{w}_{key}")
+            for j in range(w * 7, min(w * 7 + 7, 27)):
+                if grid.at[j, "shi"] or pattern == "Leave blank":
+                    continue
+                weekday = (start + timedelta(days=j)).weekday()
+                if pattern.startswith("Days"):
+                    shift = "6AM-6PM" if weekday < (5 if pattern.endswith("Fri") else 6) else "OFF"
+                elif pattern.startswith("Nights"):
+                    shift = "5PM-6AM" if weekday < 4 else "OFF"
+                else:
+                    shift = pattern
+                grid.at[j, "shi"] = shift
+    labels = ["Shift", "Assessment", "Primary attending", "Secondary attending", "Primary APP/fellow", "Secondary APP/fellow"]
+    edited = st.data_editor(grid, hide_index=True, disabled=["Day", "Date"],
+        column_config=dict(zip(PRESENTER_FIELDS, labels)), key="grid_"+key, height=430)
+    row = dict(source)
+    row["name"] = name.strip()
+    for field in PRESENTER_FIELDS:
+        for day, value in enumerate(edited[field], 1):
+            row[f"{field}{day:02}"] = str(value) if pd.notna(value) else ""
+    if any(k.startswith(("d_att", "n_att", "d_app", "n_app")) for k in source):
         if st.checkbox("Fill blank provider fields from batch coverage for standard shifts",
                        key="coverage_"+key, value=False):
             for day in PRESENTER_DAYS:
@@ -281,26 +373,158 @@ def presenter_page():
                         if not row[dest] and not (period == "n" and role == "att" and number == 2):
                             row[dest] = source.get(f"{period}_{role}{suffix}_{number}", "")
             st.caption("Check the import preview. Coverage may differ from the student's assigned preceptors.")
-        missing = [str(i) for i in PRESENTER_DAYS if not row[f"shi{i:02}"]]
-        if not name.strip() or missing:
+    return row
+
+
+def presenter_page():
+    st.header("PICU AI Presenter")
+    st.caption("Upload the raw Posted Schedule export from REDCap. Select a rotation to download individual student PDFs and the manual import CSV.")
+    upload = st.file_uploader("Posted Schedule CSV or Excel file", type=["csv", "xlsx"],
+                              key="presenter_schedule", help="You can also start with batch_import_full.csv and enter shifts here.")
+    if upload is None:
+        return
+    with st.expander("Optional files"):
+        headshot_file = st.file_uploader("Student Headshot CSV", type=["csv"], key="presenter_headshots",
+                                        help="Use record_id and student_headshot_link from the student project.")
+        details_file = st.file_uploader("Student roster or posted schedule to match by ID", type=["csv", "xlsx"],
+                                       key="presenter_details", help="Useful if the first upload is a provider batch.")
+    try:
+        batch = presenter_read(upload)
+        details = presenter_read(details_file) if details_file is not None else None
+        headshots = presenter_read(headshot_file) if headshot_file is not None else None
+    except (ValueError, UnicodeError, OSError, zipfile.BadZipFile) as exc:
+        st.error(f"Check the uploaded file. {exc}")
+        return
+    if headshots is not None and "student_headshot_link" not in headshots:
+        st.error("The headshot CSV needs student_headshot_link and record_id.")
+        return
+    if "start_date" not in batch:
+        st.error("The schedule export needs start_date.")
+        return
+    valid = batch["start_date"].notna() & batch["record_id"].ne("")
+    if "rosterpresent" in batch:
+        valid &= ~batch["rosterpresent"].str.strip().str.lower().isin(["0", "no", "false"])
+    batch = batch[valid]
+    dates = sorted(batch["start_date"].unique())
+    if not dates:
+        st.error("No student rows with a valid start date were found.")
+        return
+    from zoneinfo import ZoneInfo
+    today = datetime.now(ZoneInfo("America/New_York")).date()
+    effective = today + timedelta(days=int(today.weekday() == 6))
+    automatic = f"Current rotation ({effective:%m/%d/%Y})"
+    custom = "Choose a date within a rotation"
+    selected = st.selectbox("Rotation start date", [automatic] + dates + [custom],
+                            format_func=lambda d: d if isinstance(d, str) else d.strftime("%m/%d/%Y"),
+                            help="Current rotation uses today's date, or the following Monday on Sundays. Pick a start date to prepare another rotation.")
+    if selected == custom:
+        effective = st.date_input("Show students active on", value=effective, key="presenter_asof")
+    if selected in (automatic, custom):
+        group = presenter_active(batch, effective)
+    else:
+        group = batch[batch["start_date"] == selected]
+    if group.empty:
+        st.info("No active students for this date. Choose a rotation start date above.")
+        return
+
+    ids = group["record_id"].unique().tolist()
+    default_ids = [rid for rid in ids if rid.lower() not in {"test", "testing"}]
+    if len(default_ids) != len(ids):
+        st.caption("Test records are unselected by default.")
+    with st.expander("Change student selection or order"):
+        chosen = st.multiselect("Students in presenter order", ids, default=default_ids,
+                                key=f"presenter_ids_{selected}_{tuple(ids)}")
+    if not chosen:
+        st.info("Select at least one student.")
+        return
+    sources = []
+    used_slots = set()
+    for rid in chosen:
+        match = group[group["record_id"] == rid]
+        if len(match) != 1:
+            st.error(f"More than one schedule matches {rid}. Resolve duplicate rows or select a specific rotation.")
+            return
+        source = match.iloc[0].to_dict()
+        if details is not None:
+            extra = details[details["record_id"] == rid]
+            if "start_date" in extra:
+                extra = extra[extra["start_date"] == source["start_date"]]
+            if extra.empty and "start_date" in details:
+                # Presenter IDs identify reusable slots, not students. Never
+                # infer a student's identity from slot position or date alone.
+                prior = details[(details["start_date"] == source["start_date"]) &
+                                details["record_id"].str.fullmatch(r"current[1-9]\d*") &
+                                ~details.index.isin(used_slots)]
+                if "rosterpresent" in prior:
+                    prior = prior[prior["rosterpresent"] == "1"]
+                if not prior.empty:
+                    selected_record = st.selectbox(
+                        f"Match {rid} to a previous Presenter row", [None] + prior.index.tolist(),
+                        format_func=lambda i: "No match" if i is None else
+                            f"{prior.at[i, 'record_id']} · {prior.loc[i].get('name', '')}",
+                        key=f"presenter_match_{source['start_date']}_{rid}"
+                    )
+                    if selected_record is not None:
+                        used_slots.add(selected_record)
+                        extra = prior.loc[[selected_record]]
+            if len(extra) > 1:
+                st.error(f"Multiple rows in the optional file match {rid}. Keep one per student and rotation.")
+                return
+            if len(extra):
+                source.update({k: v for k, v in extra.iloc[0].items() if k != "record_id" and (v != "" or k not in source)})
+        if not str(source.get("name", "")).strip():
+            source["name"] = format_name(source.get("legal_name") or source.get("student_name") or "")
+        try:
+            link = presenter_headshot(rid, source, headshots)
+        except ValueError as exc:
+            st.error(str(exc))
+            return
+        sources.append((rid, source, link))
+
+    n = len(sources)
+    st.subheader(f"{n} student{'s' if n != 1 else ''} selected")
+    needs_entry = any(not src["name"].strip() or not any(src.get(f"shi{i:02}", "").strip()
+                      for i in PRESENTER_DAYS) for _, src, _ in sources)
+    if needs_entry:
+        st.info("The upload is missing student names or shifts. Add them below or upload the completed Posted Schedule.")
+    edit = st.checkbox("Edit names, shifts, assignments or providers", value=needs_entry,
+                       key=f"edit_{selected}_{needs_entry}")
+    rows, summary = [], []
+    ready = True
+    for index, (rid, source, link) in enumerate(sources, 1):
+        slot = f"current{index}"
+        if edit:
+            st.subheader(f"{slot} · {rid}")
+            source = presenter_edit(source, f"{source['start_date']}_{rid}_{hash(tuple(source.items()))}")
+        row = presenter_row(slot, source, link)
+        rows.append(row)
+        filled = sum(bool(row[f"shi{i:02}"].strip()) for i in PRESENTER_DAYS)
+        summary.append({"Presenter": slot, "Student": row["name"], "Start": row["start_date"],
+                        "Shift entries": f"{filled}/27", "Headshot": "Yes" if link else "No"})
+        if not row["name"].strip() or not filled:
+            st.warning(f"{rid} needs a name and a schedule before download.")
             ready = False
-            if not name.strip():
-                st.caption("Enter the student's name.")
-            if missing:
-                st.caption("Shifts needed for days " + ", ".join(missing))
-        output.append(row)
+        elif filled < 27:
+            st.warning(f"{rid} has {27-filled} blank shift days. These will stay blank in the import.")
+    st.dataframe(pd.DataFrame(summary), hide_index=True)
+    presenter_pdf_downloads(rows)
     if not ready:
         return
-    if len({r["name"].casefold() for r in output}) < len(output):
-        st.warning("Two slots have the same student name. Check the selected schedules.")
-    for slot in PRESENTER_SLOTS[len(output):]:
-        output.append({"record_id": slot, "rosterpresent": "0"})
-    result = pd.DataFrame(output).fillna("")
-    st.subheader("Presenter import preview")
-    st.dataframe(result, hide_index=True)
-    st.caption("When replacing the previous rotation, enable overwriting with blanks in REDCap to clear old schedule values. Fields outside this CSV, including headshot links, are unchanged.")
-    st.download_button("Download PICU AI Presenter CSV", result.to_csv(index=False).encode("utf-8"),
-                       f"picu_ai_presenter_{start}.csv", "text/csv")
+    st.subheader('REDCap import')
+    if n > 3:
+        st.warning("Your example has three presenter records. Check the destination before importing additional records.")
+    clear_third = n < 3 and st.checkbox("Also deactivate current3 from an earlier rotation", value=False,
+                                        help="If unchecked, any existing third record stays unchanged.")
+    result = presenter_export(rows, clear_third)
+    if n == 1:
+        st.caption("current2 is included with rosterpresent set to 0.")
+    if not all(row["student_headshot_link"] for row in rows):
+        st.caption("Unmatched student headshot links are blank. Upload the optional Student Headshot CSV to include them.")
+    with st.expander("Preview CSV"):
+        st.dataframe(result, hide_index=True)
+    st.download_button("Download Presenter CSV", result.to_csv(index=False).encode("utf-8"),
+                       "picu_ai_current_schedule.csv", "text/csv")
+    st.caption("In the Presenter project, use the Data Import Tool. To clear old values, allow blanks to overwrite existing data. Check the preview before committing, including blank headshot links.")
 
 
 st.set_page_config(page_title="Batch Preceptor → REDCap Import", layout="wide")
