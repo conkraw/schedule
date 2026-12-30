@@ -212,6 +212,7 @@ if mode == "Format OPD + Summary":
     
     # ─── 1. Aggregate schedule assignments by date ────────────────────────────────
     assignments_by_date = {}
+    night_attendings = defaultdict(list)
     for file in schedule_files:
         df = pd.read_excel(file, header=None, dtype=str)
         # find all date headers
@@ -238,14 +239,19 @@ if mode == "Format OPD + Summary":
                 if not raw or date_pat.match(raw):
                     break
                 desc = raw.lower()
-                prov = str(df.iat[r, col0+1]).strip()
-                if desc in grp and prov:
-                    #IF ONLY WANT TO THE FIRST APP/FELLOW THEN UNHASH
-                    #if desc == FIRST_APP_FELLOW_DAY and grp[desc]:
-                    #    continue  # skip any additional ones
-                    for person in expand_providers(prov):
+                if desc not in grp or col0 + 1 >= df.shape[1]:
+                    continue
+                prov = df.iat[r, col0 + 1]
+                if pd.isna(prov):
+                    continue
+                for person in expand_providers(prov):
+                    if base_map[desc] == "n_att":
+                        # Preserve calendar order across shift times and uploaded files.
+                        if person not in night_attendings[d]:
+                            night_attendings[d].append(person)
+                    else:
                         grp[desc].append(person)
-    
+
     # ─── 2. Read student list ─────────────────────────────────────────────────────
     students_df = pd.read_csv(student_file, dtype=str)
     legal_names = students_df["legal_name"].dropna().tolist()
@@ -260,6 +266,12 @@ if mode == "Format OPD + Summary":
         st.error("The student CSV must include a 'start_date' column.")
         st.stop()
     
+    single_night = st.checkbox(
+        "Keep only the first night attending per day",
+        value=True,
+        help="Uses the first name in upload and calendar order. Clear to include additional night attendings."
+    )
+    extra_nights = {}
     rows = []
     for _, srow in students_df.iterrows():
         rid = str(srow["record_id"]).strip()
@@ -295,7 +307,13 @@ if mode == "Format OPD + Summary":
             if second_att:
                 provider_fields[f"d_att{day_suffix}_2"] = format_name(second_att)
     
-            # Everything else (skip the pinned attending keys)
+            nights = night_attendings.get(date, [])
+            if single_night and len(nights) > 1:
+                extra_nights[date] = nights
+            for i, name in enumerate(nights[:1] if single_night else nights, start=1):
+                provider_fields[f"n_att{day_suffix}_{i}"] = name
+
+            # Night attendings were collected separately across all PM shifts.
             for des, provs in day_data.items():
                 if des in FIRST_ATT_KEYS or des in SECOND_ATT_KEYS:
                     continue
@@ -336,7 +354,20 @@ if mode == "Format OPD + Summary":
         rows.append(row)
     
     # ─── 4. Display & download ────────────────────────────────────────────────────
+    if extra_nights:
+        with st.expander(f"Review additional night attendings omitted on {len(extra_nights)} date(s)"):
+            st.dataframe(pd.DataFrame([
+                {"Date": d.isoformat(), "Kept": names[0], "Omitted": ", ".join(names[1:])}
+                for d, names in sorted(extra_nights.items())
+            ]))
+
     out_df = pd.DataFrame(rows)
+    ignored_columns = st.multiselect(
+        "Exclude columns from the REDCap CSV",
+        options=sorted(c for c in out_df.columns if c not in {"record_id", "start_date"}),
+        help="Choose any provider columns to remove from the preview and download for this export."
+    )
+    out_df = out_df.drop(columns=ignored_columns)
     csv_full = out_df.to_csv(index=False).encode("utf-8")
     
     st.subheader("✅ Full REDCap Import Preview")
