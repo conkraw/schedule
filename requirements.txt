@@ -8,3 +8,4 @@ xlrd>=2,<3
 requests>=2.32,<3
 cryptography>=46
 matplotlib>=3.9,<4
+reportlab
