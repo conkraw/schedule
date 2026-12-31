@@ -136,6 +136,147 @@ def window_dates(all_dates, start_date):
 
 
     
+APP_DAY = "app/fellow day 6:30a-6:30p"
+APP_NIGHT = "app/fellow night 5p-7a"
+APP_ON_CALL = "on-call 6:30a-6:30a"
+DEFAULT_APP_EXCLUSIONS = ["Savanna Snyder"]
+
+
+def app_names(names):
+    """Keep QGenda order and count a provider only once per shift."""
+    unique = {}
+    for name in names:
+        clean = " ".join(name.split())
+        if clean:
+            unique.setdefault(clean.casefold(), clean)
+    return list(unique.values())
+
+
+def app_exclusions(available):
+    """Apply edits immediately. Only an explicit save changes app-wide defaults."""
+    import json
+    import os
+    from pathlib import Path
+    from tempfile import NamedTemporaryFile
+
+    settings = Path(__file__).with_name("picu_app_exclusions.json")
+    defaults = DEFAULT_APP_EXCLUSIONS
+    try:
+        saved = json.loads(settings.read_text(encoding="utf-8"))
+        if not isinstance(saved, list) or not all(isinstance(n, str) for n in saved):
+            raise ValueError("Expected a list of names.")
+        defaults = app_names(saved)
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError):
+        st.warning("Could not read saved APP exclusions. Check the list below before exporting.")
+
+    options = sorted(app_names(defaults + available), key=str.casefold)
+    selected = st.multiselect(
+        "Exclude APPs and fellows from all shifts",
+        options=options, default=defaults, key="picu_app_exclusions",
+        help="Remove a name once approved. Changes apply to all dates in this batch before slots are filled."
+    )
+    with st.expander("Save exclusions for future uploads"):
+        st.caption("Saving changes the defaults for everyone using this app. The list is stored beside the script in picu_app_exclusions.json. A server reset may remove it.")
+        if st.button("Save as default exclusions", key="save_picu_app_exclusions"):
+            temp_path = None
+            try:
+                with NamedTemporaryFile("w", dir=settings.parent, delete=False, encoding="utf-8") as tmp:
+                    temp_path = Path(tmp.name)
+                    json.dump(selected, tmp, ensure_ascii=False)
+                os.replace(temp_path, settings)
+                st.success("APP and fellow exclusions saved.")
+            except OSError:
+                st.warning("Could not save to this server. Your selection still applies to this batch.")
+            finally:
+                if temp_path and temp_path.exists():
+                    temp_path.unlink(missing_ok=True)
+    return {name.casefold() for name in selected}
+
+
+def app_shift_options(day_data, excluded):
+    """Count raw candidates before exclusions. Keep on-call priority at night."""
+    def eligible(names):
+        return [name for name in names if name.casefold() not in excluded]
+
+    days = app_names(day_data.get(APP_DAY, []))
+    nights = app_names(day_data.get(APP_NIGHT, []))
+    on_call = app_names(day_data.get(APP_ON_CALL, []))
+    yield "d_app", days, eligible(days)
+
+    # An on-call assignment supplies one provider, as in the original export.
+    combined = app_names(on_call + nights)
+    choices = app_names(eligible(on_call)[:1] + eligible(nights))
+    if len(combined) >= 3:
+        choices = eligible(combined)
+    yield "n_app", combined, choices
+
+
+def review_app_slots(assignments, day_numbers):
+    """Choose once per calendar date and shift, shared by all students that day."""
+    st.subheader("APP and fellow assignments")
+    available = [name for day in assignments.values() for task in (APP_DAY, APP_NIGHT, APP_ON_CALL)
+                 for name in day.get(task, [])]
+    excluded = app_exclusions(available)
+    slots, review, reduced = {}, [], []
+    for day in sorted(day_numbers):
+        for prefix, raw, choices in app_shift_options(assignments[day], excluded):
+            if not raw:
+                continue
+            shift = "Day" if prefix == "d_app" else "Night"
+            fields = ", ".join(f"{prefix}{i:02}" for i in sorted(day_numbers[day]))
+            label = f"{day:%a %b %d, %Y} · {shift} · {fields}"
+            # Keep original positions blank if exclusion leaves fewer than two.
+            # Never emit a third field, even for overlapping calendar uploads.
+            width = min(2, len(raw))
+            slots[day, prefix] = (choices[:2] + ["", ""])[:width]
+            if len(raw) >= 3:
+                review.append((day, prefix, label, raw, choices))
+            if len(choices) < width and any(n.casefold() in excluded for n in raw):
+                reduced.append({"Shift": label, "Kept": ", ".join(choices) or "None",
+                                "Excluded": ", ".join(n for n in raw if n.casefold() in excluded)})
+
+    confirmed = True
+    if review:
+        unresolved = sum(len(choices) > 2 for _, _, _, _, choices in review)
+        count = len(review)
+        message = ("1 shift lists" if count == 1 else f"{count} shifts list") + " three or more APPs or fellows."
+        if unresolved:
+            message += f" Review the {unresolved} with more than two eligible providers before downloading."
+        else:
+            message += " Exclusions leave at most two eligible providers per shift. You can change their order below."
+        st.warning(message)
+        with st.expander("Review or change slot 1 and slot 2", expanded=bool(unresolved)):
+            st.caption("The first two eligible names are preselected. Each change applies to all students on that date and shift.")
+            review_area = st.container(height=400) if len(review) > 4 else st.container()
+            with review_area:
+                for day, prefix, label, raw, choices in review:
+                    info, first_col, second_col = st.columns([1.7, 1, 1])
+                    info.write(label)
+                    info.caption("QGenda order · " + ", ".join(raw))
+                    if not choices:
+                        first_col.caption("All excluded")
+                        continue
+                    key = f"picu_{prefix}_{day.isoformat()}_{tuple(choices)}"
+                    first = first_col.selectbox("Slot 1", choices, key=key + "_1")
+                    remaining = [name for name in choices if name != first]
+                    second = second_col.selectbox(
+                        "Slot 2", remaining + [""], key=key + "_2_" + first,
+                        format_func=lambda value: value or "Leave blank"
+                    )
+                    slots[day, prefix] = [first, second]
+            if unresolved:
+                decision = tuple((d.isoformat(), p, tuple(choices), tuple(slots[d, p]))
+                                 for d, p, _, _, choices in review if len(choices) > 2)
+                confirmed = st.checkbox("I reviewed the shifts with more than two eligible providers",
+                                        key=f"picu_app_review_{hash(decision)}")
+    if reduced:
+        with st.expander(f"Shifts with an empty slot after exclusions ({len(reduced)})"):
+            st.dataframe(pd.DataFrame(reduced), hide_index=True)
+    return slots, confirmed
+
+
 PRESENTER_DAYS = range(1, 28)
 PRESENTER_FIELDS = ("shi", "ass", "p_att", "s_att", "p_app", "s_app")
 PRESENTER_DAILY = [f"{field}{day:02}" for field in PRESENTER_FIELDS for day in PRESENTER_DAYS]
@@ -569,7 +710,7 @@ elif mode == "Format OPD + Summary":
             st.success("All required calendars uploaded and verified by content.")
     
     student_file = st.file_uploader(
-        "2) Upload Redcap Rotation list CSV (must have 'legal_name' and 'start_date')",
+        "2) Upload REDCap rotation list CSV with record_id and start_date",
         type=["csv"]
     )
     
@@ -593,13 +734,10 @@ elif mode == "Format OPD + Summary":
         "picu attending pm call 5p-11:30a":   "n_att",
         "picu attending pm call 5p-8a":       "n_att",
         
-        "app/fellow day 6:30a-6:30p":         "d_app",
-        "app/fellow night 5p-7a":             "n_app",
-        "on-call 6:30a-6:30a":                "n_app",}
-
-    
-
-    FIRST_APP_FELLOW_DAY = "app/fellow day 6:30a-6:30p"  # <-- add
+        APP_DAY:       "d_app",
+        APP_NIGHT:     "n_app",
+        APP_ON_CALL:   "n_app",
+    }
 
     FIRST_ATT_KEYS = {"1st picu attending 7:30a-4p", "1st picu attending 7:30a-2p", "1st picu attending 7:30a-5p"}
     SECOND_ATT_KEYS = {"2nd picu attending 7:45a-12p"}
@@ -648,7 +786,6 @@ elif mode == "Format OPD + Summary":
 
     # ─── 2. Read student list ─────────────────────────────────────────────────────
     students_df = pd.read_csv(student_file, dtype=str)
-    legal_names = students_df["legal_name"].dropna().tolist()
     
     # ─── 3. Build REDCap rows (one per student, with per-student 4-week window) ───
     all_dates = sorted(assignments_by_date.keys())
@@ -665,26 +802,30 @@ elif mode == "Format OPD + Summary":
         value=True,
         help="Uses the first name in upload and calendar order. Clear to include additional night attendings."
     )
+    # Collect just the calendar dates that will appear in the batch. Shared
+    # shifts get one set of dropdowns, even when rotations overlap.
+    student_windows = []
+    day_numbers = defaultdict(set)
+    for _, srow in students_df.iterrows():
+        rid = str(srow["record_id"]).strip() if pd.notna(srow["record_id"]) else ""
+        sd = to_date_or_none(srow["start_date"])
+        if not rid or sd is None:
+            continue
+        dates_for_student = window_dates(all_dates, sd)[:27]
+        if not dates_for_student:
+            continue
+        student_windows.append((rid, sd, dates_for_student))
+        for index, day in enumerate(dates_for_student, 1):
+            day_numbers[day].add(index)
+
+    if not student_windows:
+        st.info("No valid student rotations overlap the uploaded calendars.")
+        st.stop()
+    app_slots, app_reviewed = review_app_slots(assignments_by_date, day_numbers)
+
     extra_nights = {}
     rows = []
-    for _, srow in students_df.iterrows():
-        rid = str(srow["record_id"]).strip()
-        sd_raw = str(srow["start_date"]).strip()
-        sd = to_date_or_none(sd_raw)
-        if not rid or sd is None:
-            # Skip or warn if missing/invalid
-            continue
-    
-        # Dates to include for this student: [start_date, start_date + 4 weeks)
-        dates_for_student = window_dates(all_dates, sd)
-        
-        dates_for_student = dates_for_student[:27]
-        
-        if not dates_for_student:
-            # If QGenda doesn't contain that start_date window, you can warn/skip
-            # st.warning(f"No schedule dates found for {rid} from {sd} to {sd + timedelta(weeks=4)}")
-            continue
-    
+    for rid, sd, dates_for_student in student_windows:
         # Build provider fields for this student's window only
         provider_fields = {}
         for day_idx, date in enumerate(dates_for_student, start=1):  # 00, 01, ...
@@ -707,25 +848,9 @@ elif mode == "Format OPD + Summary":
             for i, name in enumerate(nights[:1] if single_night else nights, start=1):
                 provider_fields[f"n_att{day_suffix}_{i}"] = name
 
-            # Night attendings were collected separately across all PM shifts.
-            for des, provs in day_data.items():
-                if des in FIRST_ATT_KEYS or des in SECOND_ATT_KEYS:
-                    continue
-                if des == "app/fellow day 6:30a-6:30p":
-                    provs = provs[:2]  # cap at two
-
-                if des == "on-call 6:30a-6:30a":
-                    provs = provs[:1]  # cap at one
-    
-                prefs = base_map.get(des)
-                if not prefs:
-                    continue
-                prefixes = [prefs + day_suffix + "_"] if isinstance(prefs, str) \
-                           else [p + day_suffix + "_" for p in prefs]
-                for i, name in enumerate(provs, start=1):
-                    for prefix in prefixes:
-                        provider_fields[f"{prefix}{i}"] = name
-
+            for prefix in ("d_app", "n_app"):
+                for i, name in enumerate(app_slots.get((date, prefix), []), start=1):
+                    provider_fields[f"{prefix}{day_suffix}_{i}"] = name
 
         # 1) Fill 01/02 from the prior day (Sunday) if available
         fill_pre_rotation_attendings(
@@ -766,7 +891,10 @@ elif mode == "Format OPD + Summary":
     
     st.subheader("✅ Full REDCap Import Preview")
     st.dataframe(out_df)
-    st.download_button("⬇️ Download Full CSV", csv_full, "batch_import_full.csv", "text/csv")
+    if app_reviewed:
+        st.download_button("⬇️ Download Full CSV", csv_full, "batch_import_full.csv", "text/csv")
+    else:
+        st.info("Review and confirm the APP/fellow selections above to download the CSV.")
 
 
 elif mode == "Roster_HMC":
